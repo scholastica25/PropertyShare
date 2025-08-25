@@ -52,6 +52,19 @@
     }
 )
 
+;; Token ownership tracking
+(define-map token-holdings
+    {
+        property-id: uint,
+        holder: principal,
+    }
+    {
+        tokens: uint,
+        purchase-price: uint,
+        acquired-at: uint,
+    }
+)
+
 ;; Read-only functions
 (define-read-only (get-property-details (property-id uint))
     (map-get? properties property-id)
@@ -67,6 +80,34 @@
 
 (define-read-only (is-authorized-verifier (verifier principal))
     (default-to false (map-get? authorized-verifiers verifier))
+)
+
+(define-read-only (get-token-holdings
+        (property-id uint)
+        (holder principal)
+    )
+    (map-get? token-holdings {
+        property-id: property-id,
+        holder: holder,
+    })
+)
+
+(define-read-only (calculate-ownership-percentage
+        (property-id uint)
+        (holder principal)
+    )
+    (let (
+            (property (unwrap! (map-get? properties property-id) (err u0)))
+            (holding (unwrap!
+                (map-get? token-holdings {
+                    property-id: property-id,
+                    holder: holder,
+                })
+                (err u0)
+            ))
+        )
+        (ok (/ (* (get tokens holding) u10000) (get total-tokens property)))
+    )
 )
 
 ;; Private functions
@@ -168,6 +209,79 @@
         (let ((fees (var-get total-platform-fees)))
             (var-set total-platform-fees u0)
             (stx-transfer? fees tx-sender contract-owner)
+        )
+    )
+)
+
+;; Token Purchase and Trading Functions
+
+;; Token purchase functionality
+(define-public (purchase-tokens
+        (property-id uint)
+        (token-amount uint)
+    )
+    (let (
+            (property (unwrap! (map-get? properties property-id) err-property-not-found))
+            (token-price (/ (get property-value property) (get total-tokens property)))
+            (total-cost (* token-amount token-price))
+            (platform-fee (calculate-platform-fee total-cost))
+            (net-cost (+ total-cost platform-fee))
+            (current-holding (default-to {
+                tokens: u0,
+                purchase-price: u0,
+                acquired-at: u0,
+            }
+                (map-get? token-holdings {
+                    property-id: property-id,
+                    holder: tx-sender,
+                })
+            ))
+            (current-stats (unwrap! (map-get? property-stats property-id) err-property-not-found))
+        )
+        (begin
+            (asserts! (not (var-get contract-paused)) err-invalid-parameter)
+            (asserts! (get verified property) err-not-verified)
+            (asserts! (get active property) err-property-not-active)
+            (asserts! (> token-amount u0) err-invalid-parameter)
+            (asserts! (<= token-amount (get available-tokens property))
+                err-insufficient-tokens
+            )
+            (asserts! (>= (stx-get-balance tx-sender) net-cost)
+                err-insufficient-funds
+            )
+            ;; Transfer payment to property owner
+            (unwrap! (stx-transfer? total-cost tx-sender (get owner property))
+                err-insufficient-funds
+            )
+            ;; Transfer platform fee
+            (unwrap! (stx-transfer? platform-fee tx-sender contract-owner)
+                err-insufficient-funds
+            )
+            ;; Update property available tokens
+            (map-set properties property-id
+                (merge property { available-tokens: (- (get available-tokens property) token-amount) })
+            )
+            ;; Update token holdings
+            (map-set token-holdings {
+                property-id: property-id,
+                holder: tx-sender,
+            } {
+                tokens: (+ (get tokens current-holding) token-amount),
+                purchase-price: (+ (get purchase-price current-holding) total-cost),
+                acquired-at: stacks-block-height,
+            })
+            ;; Update property statistics
+            (map-set property-stats property-id
+                (merge current-stats { total-holders: (if (is-eq (get tokens current-holding) u0)
+                    (+ (get total-holders current-stats) u1)
+                    (get total-holders current-stats)
+                ) }
+                ))
+            ;; Update platform fees
+            (var-set total-platform-fees
+                (+ (var-get total-platform-fees) platform-fee)
+            )
+            (ok true)
         )
     )
 )
